@@ -73,8 +73,6 @@ class PhoneUpdateTests(unittest.TestCase):
         self.assertIn('Source verification failed', result.stderr)
         self.assertEqual(os.readlink(self.app / 'current'), self.previous)
 
-
-
     def test_updated_runtime_completes_and_persists_a_six_agent_task(self):
         """Exercise the installed source after the updater, not just its files."""
         import time
@@ -100,21 +98,39 @@ class PhoneUpdateTests(unittest.TestCase):
                        '--data', str(self.app / 'data'),
                        '--config', str(self.app / 'android-local.json'), '--port', '0']
 
-            def start():
-                child = subprocess.Popen(command, cwd=self.app / 'current',
-                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         text=True)
-                ready = child.stdout.readline()
-                self.assertTrue(ready, child.stderr.read()[-2000:])
-                payload = json.loads(ready)
-                self.assertEqual(payload['status'], 'ready')
-                return child, 'http://127.0.0.1:' + str(payload['port'])
-
             def stop(child):
-                child.terminate()
-                child.wait(timeout=10)
-                child.stdout.close()
-                child.stderr.close()
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+
+            def start():
+                # A live subprocess never closes its stderr pipe at readiness.
+                # Use fixture-local logs and bound startup independently of the suite.
+                stdout_path = self.root / 'server-stdout.log'
+                stderr_path = self.root / 'server-stderr.log'
+                with stdout_path.open('w') as stdout, stderr_path.open('w') as stderr:
+                    child = subprocess.Popen(command, cwd=self.app / 'current',
+                                             stdout=stdout, stderr=stderr, text=True)
+                try:
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline and child.poll() is None:
+                        with stdout_path.open() as stdout:
+                            line = stdout.readline(4096)
+                        if line.endswith('\n'):
+                            payload = json.loads(line)
+                            self.assertEqual(payload['status'], 'ready')
+                            return child, 'http://127.0.0.1:' + str(payload['port'])
+                        time.sleep(.05)
+                    with stderr_path.open() as stderr:
+                        diagnostics = stderr.read(2000)
+                    self.fail('Server did not report readiness within 10 seconds: ' + diagnostics)
+                except BaseException:
+                    stop(child)
+                    raise
 
             def api(base, path, body=None):
                 request = urllib.request.Request(
@@ -160,10 +176,7 @@ class PhoneUpdateTests(unittest.TestCase):
             self.assertEqual((self.app / 'data/pairing-token').read_text(), token)
         finally:
             if process is not None:
-                process.terminate()
-                process.wait(timeout=10)
-                process.stdout.close()
-                process.stderr.close()
+                stop(process)
             model.close()
 
 if __name__ == '__main__':
