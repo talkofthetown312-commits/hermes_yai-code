@@ -16,6 +16,7 @@ secrets.json
 token.json
 tokens.json
 pairing-token
+pairing-qr.svg
 pairing_token
 release.properties
 *.db
