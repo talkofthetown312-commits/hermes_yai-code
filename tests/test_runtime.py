@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -148,9 +149,18 @@ class RuntimeTests(unittest.TestCase):
                 with urllib.request.urlopen(req) as response:
                     return response.status, response.read()
             except urllib.error.HTTPError as error:
-                return error.code, error.read()
+                with error:
+                    return error.code, error.read()
         try:
             self.assertEqual(request('/api/status')[0], 401)
+            ticket = self.runtime.pairing.issue()
+            self.assertEqual(request('/api/pair', {'ticket': ticket}, Origin='https://example.invalid')[0], 403)
+            self.assertEqual(request('/api/pair', {'ticket': 'wrong'})[0], 401)
+            self.assertEqual(request('/api/status', Authorization='Bearer ' + ticket)[0], 401)
+            status, auth = request('/api/pair', {'ticket': ticket})
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(auth)['token'] == self.runtime.token)
+            self.assertEqual(request('/api/pair', {'ticket': ticket})[0], 401)
             headers = {'Authorization': 'Bearer ' + self.runtime.token}
             self.assertEqual(request('/api/status', **headers)[0], 200)
             self.assertEqual(request('/api/chats', {}, Origin='https://evil.invalid', **headers)[0], 403)
@@ -278,6 +288,38 @@ class ProviderTests(unittest.TestCase):
 
 
 class ToolTests(unittest.TestCase):
+    def test_ticket_is_short_lived_and_replaced_at_next_open(self):
+        from hermes_runtime.pair import BrowserPairing
+        pairing = BrowserPairing()
+        with patch('hermes_runtime.pair.time.monotonic', return_value=100):
+            old = pairing.issue()
+            new = pairing.issue()
+            self.assertFalse(pairing.redeem(old))
+        with patch('hermes_runtime.pair.time.monotonic', return_value=190):
+            self.assertFalse(pairing.redeem(new))
+
+    def test_cli_check_reports_only_known_failures_and_stops_hung_command(self):
+        from hermes_runtime.device import _check_command, check_hermes
+        self.assertEqual(_check_command(sys.executable, '-c',
+            """print("private login URL or token\\nNo module named 'openai'"); raise SystemExit(1)"""),
+            'missing_openai')
+        self.assertEqual(_check_command(sys.executable, '-c',
+            """print("No module named 'private_local_name'"); raise SystemExit(1)"""),
+            'missing_python_module')
+        self.assertEqual(_check_command(sys.executable, '-c', 'import time; time.sleep(30)', timeout=.1),
+                         'timed_out')
+        with patch('hermes_runtime.device.shutil.which', return_value=None):
+            self.assertEqual(check_hermes(), {'launcher': 'not_found'})
+        with patch('hermes_runtime.device.shutil.which', return_value='/test/launcher'), \
+                patch('hermes_runtime.device._check_command', return_value='timed_out') as command:
+            self.assertEqual(check_hermes()['pm_doctor'], 'skipped_after_timeout')
+            command.assert_called_once_with('/test/launcher', 'chat', '--help')
+
+    def test_device_memory_can_be_restricted(self):
+        from hermes_runtime.device import inspect
+        with patch('pathlib.Path.read_text', side_effect=PermissionError):
+            self.assertEqual(inspect()['memory'], {})
+
     def test_qr_url_rejects_other_ports_and_fragments(self):
         from hermes_runtime.pair import pairing_url
         self.assertIn('/#pair=', pairing_url('a' * 43, 18877))

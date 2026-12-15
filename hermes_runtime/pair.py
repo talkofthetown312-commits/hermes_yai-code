@@ -3,6 +3,52 @@ import argparse
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+
+
+class BrowserPairing:
+    """Single-use ticket for the browser opened from a running Termux session."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ticket = None
+        self.deadline = 0
+
+    def issue(self):
+        with self.lock:
+            self.ticket = secrets.token_urlsafe(32)
+            self.deadline = time.monotonic() + 90
+            return self.ticket
+
+    def redeem(self, ticket):
+        with self.lock:
+            if (not self.ticket or time.monotonic() >= self.deadline
+                    or not isinstance(ticket, str) or not ticket.isascii()
+                    or not secrets.compare_digest(self.ticket, ticket)):
+                return False
+            self.ticket = None
+            return True
+
+    def open(self, port):
+        opener = shutil.which('termux-open-url')
+        if not opener:
+            return False
+        # Only the short-lived ticket crosses the Android intent boundary.
+        url = f'http://127.0.0.1:{port}/#ticket=' + self.issue()
+        try:
+            result = subprocess.run([opener, url], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=8)
+            if result.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        with self.lock:
+            self.ticket = None
+        return False
 
 
 def pairing_url(token, port):

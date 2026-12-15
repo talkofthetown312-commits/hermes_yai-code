@@ -1,13 +1,15 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const pairedFragment = new URLSearchParams(location.hash.slice(1)).get('pair');
-if (pairedFragment) {
+const fragment = new URLSearchParams(location.hash.slice(1));
+const pairedFragment = fragment.get('pair'), ticket = fragment.get('ticket');
+if (pairedFragment || ticket) {
   window.history.replaceState(null, '', location.pathname);
-  if (/^[A-Za-z0-9_-]{32,100}$/.test(pairedFragment)) localStorage.setItem('hermes-pocket-token', pairedFragment);
+  if (!ticket && /^[A-Za-z0-9_-]{32,100}$/.test(pairedFragment)) localStorage.setItem('hermes-pocket-token', pairedFragment);
 }
 let token = localStorage.getItem('hermes-pocket-token') || '';
 let current = null, busy = false, ready = false, sending = false, uploading = false, polling = false;
 let currentChat = null, rendered = '', fileRefreshKey = '';
+let discovery = 0;
 const drafts = new Map(), cache = new Map(), openTools = new Set();
 const welcome = $('messages').innerHTML;
 const nativeApp = /HermesPocket\//.test(navigator.userAgent || '');
@@ -40,8 +42,10 @@ function draft() {
 }
 function rememberDraft() { const d = draft(); d.text = $('prompt').value; d.consent = $('cloud-consent').checked; }
 function controls() {
-  $('send').disabled = busy || !ready || sending || uploading;
-  $('attach').disabled = busy || !ready || sending || uploading;
+  const unavailable = !ready || !$('models').value;
+  $('send').disabled = busy || unavailable || sending || uploading;
+  $('attach').disabled = busy || unavailable || sending || uploading;
+  $('cancel-task').hidden = !busy;
   $('new').disabled = sending || uploading;
   $('mode').disabled = !!current || sending || uploading;
   $('models').disabled = !!current || sending || uploading;
@@ -53,14 +57,22 @@ function route() {
   $('cloud-consent-row').hidden = local || !draft().files.length;
 }
 async function models() {
+  const request = ++discovery, mode = $('mode').value;
+  const selected = currentChat ? currentChat.model : $('models').value;
+  $('models').replaceChildren();
+  controls();
+  if (!ready) return;
+  $('status').textContent = 'Paired · checking models…';
   try {
-    const r = await api('models?mode=' + encodeURIComponent($('mode').value)), selected = $('models').value;
-    $('models').replaceChildren();
+    const r = await api('models?mode=' + encodeURIComponent(mode));
+    if (request !== discovery) return;
     for (const name of r.models) { const o = el('option', name); o.value = name; $('models').append(o); }
-    if (r.models.includes(selected)) $('models').value = selected;
-    if (!r.online && $('mode').value === 'local') notice(r.detail);
-    else if (!r.models.length && $('mode').value === 'local') notice('No local model installed.');
-  } catch (e) { notice(e.message); }
+    if (currentChat || r.models.includes(selected)) $('models').value = selected;
+    $('status').textContent = $('models').value ? 'Paired · model selected' : 'Paired · workbench only';
+    notice($('models').value ? '' : (r.detail || 'Selected model unavailable. Refresh or start a new chat.'));
+  } catch (e) {
+    if (request === discovery) { $('status').textContent = 'Paired · model check failed'; notice(e.message); }
+  } finally { controls(); }
 }
 function switchChat(id) {
   if (sending || uploading) return;
@@ -73,6 +85,7 @@ function switchChat(id) {
     $('messages').innerHTML = welcome; controls(); route();
     $('artifacts').textContent = 'Choose a conversation first.';
     notice('Choose Local or Cloud. Attachments stay on this phone until sent.');
+    models();
     refreshHistory().catch(e => notice(e.message));
   }
 }
@@ -167,9 +180,16 @@ function renderDraft() {
   route(); controls();
 }
 function render(chat) {
+  const newlyOpened = !currentChat || currentChat.id !== chat.id;
   currentChat = chat; busy = chat.state === 'running'; $('mode').value = chat.mode || 'cloud';
-  route(); $('models').value = chat.model;
-  controls(); $('status').textContent = busy ? 'Hermes is working…' : ready ? 'Connected · ' + (chat.mode === 'local' ? chat.model : 'Cloud provider') : 'Adapter check needed';
+  route();
+  if (newlyOpened) {
+    ++discovery;
+    $('models').replaceChildren(new Option(chat.model, chat.model));
+  }
+  controls();
+  if (busy) $('status').textContent = 'Hermes is working…';
+  else if ($('models').value) $('status').textContent = 'Paired · ' + chat.model;
   const signature = JSON.stringify(chat);
   if (signature !== rendered) {
     rendered = signature;
@@ -194,7 +214,7 @@ function render(chat) {
     if (!chat.messages.length) area.innerHTML = welcome;
     if (near) area.scrollTop = area.scrollHeight;
   }
-  notice(chat.error);
+  if (chat.error || newlyOpened) notice(chat.error);
   const key = chat.id + ':' + signature;
   if (!busy && key !== fileRefreshKey && !$('file-panel').hidden) { fileRefreshKey = key; refreshFiles(); }
 }
@@ -228,10 +248,11 @@ async function refreshFiles() {
 async function connect() {
   try {
     const state = await api('status'); ready = state.ready;
-    const preview = state.adapter === 'phone-staging-no-agent';
-    $('status').textContent = preview ? 'Staging connected · Models disabled' : (ready ? 'Connected · Hermes ready' : 'Adapter check needed');
-    notice(preview ? 'Synthetic-only preview. No model or agent runs here.' : (state.ready ? '' : state.detail)); controls(); $('settings').textContent = 'Paired';
-    await models(); await refreshHistory(); if (current) await load();
+    $('status').textContent = 'Paired';
+    controls(); $('settings').textContent = 'Paired';
+    await refreshHistory();
+    if (current) await load();
+    else await models();
   } catch (e) { ready = false; controls(); $('status').textContent = 'Not connected'; notice(e.message); }
 }
 async function ensureChat() {
@@ -296,7 +317,7 @@ document.addEventListener('click', e => {
   if (b) { $('prompt').value = b.dataset.prompt; rememberDraft(); $('prompt').focus(); }
 });
 $('composer').onsubmit = async e => {
-  e.preventDefault(); if (busy || !ready || sending || uploading) return;
+  e.preventDefault(); if ($('send').disabled) return;
   rememberDraft(); const d = draft(), message = d.text.trim() || (d.files.length ? 'Please analyse the attached files.' : '');
   if (!message) return;
   if (d.files.length && $('mode').value === 'cloud' && !d.consent) { notice('Review the Cloud sharing notice and tick the consent box before sending.'); return; }
@@ -306,6 +327,7 @@ $('composer').onsubmit = async e => {
     const cloud = $('mode').value === 'cloud';
     if (cloud && !window.confirm('Send this conversation history and selected attachments to the selected verified free cloud model?')) return;
     await api('send', {id: current, message, attachments: d.files.map(f => f.id), consent: d.consent, conversation_consent: cloud, skill: window.runtimeSkill || null});
+    window.runtimeSkill = null;
     d.text = ''; d.files = []; d.consent = false; $('prompt').value = ''; $('cloud-consent').checked = false;
     renderDraft(); await load();
   } catch (e) { notice(e.message); }
@@ -315,4 +337,19 @@ setInterval(async () => {
   if (!current || polling || document.hidden || uploading || sending) return;
   polling = true; try { await load(); } finally { polling = false; }
 }, 1400);
-route(); controls(); if (token) connect(); else notice('Start the bridge in Termux, then tap Connect to pair.');
+async function start() {
+  route(); controls();
+  if (ticket) {
+    try {
+      const pair = await api('pair', {ticket});
+      token = pair.token;
+      localStorage.setItem('hermes-pocket-token', token);
+    } catch (error) {
+      notice(error.message);
+      return;
+    }
+  }
+  if (token) await connect();
+  else notice('Start the bridge in Termux, then tap Connect to pair.');
+}
+start();

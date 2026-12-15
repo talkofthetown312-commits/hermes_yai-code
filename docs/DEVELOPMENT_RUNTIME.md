@@ -6,8 +6,29 @@ chats stay in place. This is development source, not a deployed or verified APK.
 
 ## Start on the Android phone
 
-Use the repository root in Termux with Python 3.10+ on POSIX. First inspect the
-phone without scanning personal stores or loading a model:
+From the repository root in Termux with Python 3.10+ and Git, run
+
+```sh
+python3 -B -m hermes_runtime.server --phone --check-hermes
+```
+
+The optional `--check-hermes` runs `hermes chat --help` and `hermes pm doctor`
+through the installed launcher. Each check has a 20-second limit. If help
+times out, the second check is skipped. The `Hermes check` line contains
+only short status codes. The check sends no chat prompt and requests no
+repairs. A pass does not verify inference or login.
+
+`--phone` starts the independent workbench using `~/.hermes-evolution-dev`.
+It asks Termux to open your browser with a single-use pairing link that
+expires in 90 seconds. Keep Termux running. If Android does not open the
+browser, follow the manual pairing instructions below. On later starts,
+you can omit `--check-hermes`.
+
+If the model list is empty, the workbench still opens. You can draft skills,
+review memory grants and manage datasets. Chat requires an available model.
+Choose a route and tap refresh once the model is configured.
+
+For a device report only, without running the installed Hermes launcher, use
 
 ```sh
 python3 -B -m hermes_runtime.device
